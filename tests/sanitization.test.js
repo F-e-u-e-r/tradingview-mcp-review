@@ -10,7 +10,7 @@ import { readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { safeString, requireFinite } from '../src/connection.js';
 import { setSymbol, setTimeframe, setVisibleRange } from '../src/core/chart.js';
-import { drawShape } from '../src/core/drawing.js';
+import { drawShape, clearAll, _resetCreated } from '../src/core/drawing.js';
 
 // ── Mock helpers ─────────────────────────────────────────────────────────
 
@@ -230,57 +230,167 @@ describe('drawing.js — sanitized evaluate calls', () => {
   });
 });
 
-// ── Source-level audits ──────────────────────────────────────────────────
+// ── drawing.js — session-scoped clear must not delete user drawings ──────
 
-describe('source audit — no unsafe interpolation patterns', () => {
-  const CORE_DIR = new URL('../src/core/', import.meta.url).pathname;
-  const coreFiles = readdirSync(CORE_DIR).filter(f => f.endsWith('.js'));
-
-  for (const file of coreFiles) {
-    it(`${file} has no .replace(/'/g) manual escaping`, () => {
-      const source = readFileSync(join(CORE_DIR, file), 'utf8');
-      assert.ok(!source.includes(".replace(/'/g,"),
-        `${file} still uses manual quote escaping — use safeString() instead`);
-    });
+describe('draw_clear — session scope (xcheck round 1, finding 4)', () => {
+  // A drawing world where getAllShapes reflects created/removed ids and
+  // createShape adds a new deterministic id each call.
+  function drawWorld(preExisting = []) {
+    let shapes = [...preExisting];
+    let n = 0;
+    const removed = [];
+    const evaluate = async (expr) => {
+      if (/getAllShapes\(\)\.map/.test(expr)) return shapes.map(s => s);
+      if (/createShape/.test(expr)) { shapes.push('rev' + (++n)); return undefined; }
+      const rm = expr.match(/removeEntity\("([^"]+)"\)/);
+      if (rm) { removed.push(rm[1]); shapes = shapes.filter(s => s !== rm[1]); return undefined; }
+      if (/removeAllShapes/.test(expr)) { removed.push('*ALL*'); shapes = []; return undefined; }
+      return undefined;
+    };
+    return { _deps: { evaluate, getChartApi: async () => 'window.__api' }, shapesRef: () => shapes, removed };
   }
 
-  // Allowlist: compile-time constants that are safe to interpolate (API path
-  // strings — never user input).
-  const VULNERABLE_PATTERNS = [
-    /evaluate\([^)]*'\$\{(?!CHART_API|apiPath|BARS_PATH)/,
-  ];
+  it('default clear removes only shapes this session created, leaving user drawings', async () => {
+    _resetCreated();
+    const w = drawWorld(['user_A', 'user_B']);
+    await drawShape({ shape: 'horizontal_line', point: { time: 100, price: 50 }, ...w });
+    await drawShape({ shape: 'vertical_line', point: { time: 200, price: 0 }, ...w });
+    const res = await clearAll({ ...w });
+    assert.equal(res.scope, 'session');
+    assert.equal(res.removed, 2);
+    assert.deepEqual(w.shapesRef().sort(), ['user_A', 'user_B'], 'pre-existing user drawings survive');
+    assert.ok(!w.removed.includes('*ALL*'), 'removeAllShapes must not be called in session scope');
+  });
 
-  for (const file of coreFiles) {
-    it(`${file} has no raw user input in evaluate() string literals`, () => {
-      const source = readFileSync(join(CORE_DIR, file), 'utf8');
-      for (const pattern of VULNERABLE_PATTERNS) {
-        assert.ok(!pattern.test(source),
-          `${file} has raw interpolation in evaluate() — use safeString()`);
+  it('all=true is the only path that removes user drawings', async () => {
+    _resetCreated();
+    const w = drawWorld(['user_A']);
+    await drawShape({ shape: 'horizontal_line', point: { time: 100, price: 50 }, ...w });
+    const res = await clearAll({ all: true, ...w });
+    assert.equal(res.scope, 'all');
+    assert.deepEqual(w.shapesRef(), [], 'all=true clears everything');
+    assert.ok(w.removed.includes('*ALL*'));
+  });
+
+  it('default clear with nothing created is a no-op, never a blanket wipe', async () => {
+    _resetCreated();
+    const w = drawWorld(['user_A', 'user_B']);
+    const res = await clearAll({ ...w });
+    assert.equal(res.action, 'noop');
+    assert.deepEqual(w.shapesRef().sort(), ['user_A', 'user_B']);
+    assert.ok(!w.removed.includes('*ALL*'));
+  });
+});
+
+// ── Source-level audits (whole tree, not just src/core) ──────────────────
+// xcheck round 1 (luna 6/7, sol 5): the old audit scanned only src/core and
+// its regex only caught `'${`, missing backtick templates and src/tools,
+// src/wait.js, src/connection.js. These gates walk ALL of src/ and fail
+// closed on any new network sink, process spawn, env override, or
+// unreviewed evaluate() interpolation.
+
+const SRC_DIR = new URL('../src/', import.meta.url).pathname;
+function srcFiles() {
+  const out = [];
+  const walk = (dir) => {
+    for (const e of readdirSync(dir, { withFileTypes: true })) {
+      const p = join(dir, e.name);
+      if (e.isDirectory()) walk(p);
+      else if (e.name.endsWith('.js')) out.push(p);
+    }
+  };
+  walk(SRC_DIR);
+  return out;
+}
+const rel = (p) => p.slice(SRC_DIR.length);
+
+describe('source audit — containment across all of src/', () => {
+  it('no file uses manual quote escaping (use safeString instead)', () => {
+    for (const f of srcFiles()) {
+      assert.ok(!readFileSync(f, 'utf8').includes(".replace(/'/g,"),
+        `${rel(f)} uses manual quote escaping — use safeString()`);
+    }
+  });
+
+  it('only connection.js performs network I/O', () => {
+    const NET = /\bfetch\s*\(|XMLHttpRequest|require\(['"]https?['"]\)|from ['"]node:https?['"]|import\(['"]node:https?['"]\)|\bnew WebSocket\b/;
+    for (const f of srcFiles()) {
+      if (rel(f) === 'connection.js') continue;
+      assert.ok(!NET.test(readFileSync(f, 'utf8')),
+        `${rel(f)} introduces network I/O — all remote access must stay in connection.js (loopback-pinned)`);
+    }
+  });
+
+  it('no file spawns a process or self-updates', () => {
+    for (const f of srcFiles()) {
+      assert.ok(!/child_process|execSync|\bspawn\s*\(|\bexec\s*\(/.test(readFileSync(f, 'utf8')),
+        `${rel(f)} spawns a process — process control is out of scope for the review build`);
+    }
+  });
+
+  it('no file reads process.env (CDP endpoint cannot be redirected by config)', () => {
+    for (const f of srcFiles()) {
+      assert.ok(!/process\.env/.test(readFileSync(f, 'utf8')),
+        `${rel(f)} reads process.env — the loopback pin must not be overridable`);
+    }
+  });
+
+  // Whitelist of every ${...} interpolation currently present in src/. A merge
+  // that adds ANY new interpolation (e.g. an `expression`/`symbol`/`text` sink
+  // evaluated in the page) fails here until it is reviewed and added — safe
+  // sinks are safeString(...) or numeric/finite-checked/constant expressions.
+  const ALLOWED_INTERP = new Set([
+    // constant API paths / selectors evaluated in-page
+    'CHART_API', 'BARS_PATH', 'apiPath', 'path',
+    // escaped user strings
+    'safeString(shape)', 'safeString(symbol)', 'safeString(timeframe)', 'safeString(id)',
+    // finite-checked numbers / bounded ints interpolated in-page
+    'f', 't', 'p1time', 'p1price', 'limit',
+    // boolean-literal control
+    "windowed ? 'true' : 'false'",
+    // JS-side (non-evaluate) string building: errors, URLs, filenames
+    'name', 'value', 'msg', 'lastError?.message', 'MAX_RETRIES',
+    'CDP_HOST', 'CDP_PORT', 'resp.status', "resp.statusText || ''",
+    'target.webSocketDebuggerUrl', "SHAPES.join(', ')", 'which', 'ts', 'seq',
+  ]);
+
+  it('every ${...} interpolation in src/ is on the reviewed safe-sink allowlist', () => {
+    const re = /\$\{([^}]*)\}/g;
+    for (const f of srcFiles()) {
+      const src = readFileSync(f, 'utf8');
+      let m;
+      while ((m = re.exec(src)) !== null) {
+        const inner = m[1].trim();
+        assert.ok(
+          ALLOWED_INTERP.has(inner) || inner.startsWith('safeString('),
+          `${rel(f)} interpolates \${${inner}} — not on the reviewed safe-sink allowlist. ` +
+          `If it reaches evaluate(), wrap strings in safeString()/validate numbers with requireFinite(), ` +
+          `then add it to ALLOWED_INTERP with review.`,
+        );
       }
-    });
-  }
+    }
+  });
 });
 
 describe('hardening invariants of the review build', () => {
-  it('connection.js pins CDP to 127.0.0.1:9222 with no env override', () => {
+  it('connection.js pins CDP to 127.0.0.1:9222 and refuses non-loopback/redirect targets', () => {
     const source = readFileSync(new URL('../src/connection.js', import.meta.url), 'utf8');
-    assert.ok(!source.includes('process.env'), 'no env-based CDP endpoint override');
     assert.ok(source.includes("CDP_HOST = '127.0.0.1'"), 'host pinned to loopback');
     assert.ok(source.includes('CDP_PORT = 9222'), 'port pinned');
+    assert.ok(/redirect:\s*'manual'/.test(source), 'local /json/list fetch must not follow redirects');
+    assert.ok(source.includes('isLoopbackWsUrl'), 'CDP target debugger URL must be loopback-checked');
+    assert.ok(source.includes('isTradingViewChartUrl'), 'CDP target must be a real tradingview.com/chart origin');
   });
 
   it('capture.js exposes no caller-controlled output path or name', () => {
     const source = readFileSync(new URL('../src/core/capture.js', import.meta.url), 'utf8');
-    assert.ok(!source.includes('filename'), 'no user-supplied name parameter');
+    // The public entry destructures ONLY region + waitForRender — no
+    // filename/path/name/dir parameter reaches output-path construction.
+    const sig = source.match(/export async function captureScreenshot\(\{([^}]*)\}/);
+    assert.ok(sig, 'captureScreenshot signature found');
+    const params = sig[1].split(',').map(s => s.split('=')[0].trim()).filter(Boolean).sort();
+    assert.deepEqual(params, ['region', 'waitForRender'], 'only region + waitForRender are accepted');
     assert.ok(source.includes("'generated', 'screenshots'"), 'fixed output directory');
-  });
-
-  it('no core module shells out or self-updates', () => {
-    const CORE_DIR = new URL('../src/core/', import.meta.url).pathname;
-    for (const file of readdirSync(CORE_DIR).filter(f => f.endsWith('.js'))) {
-      const source = readFileSync(join(CORE_DIR, file), 'utf8');
-      assert.ok(!/child_process|execSync|spawn\(/.test(source),
-        `${file} must not spawn processes in the review build`);
-    }
+    assert.ok(/flag:\s*'wx'/.test(source), 'screenshot writes must be exclusive to avoid silent overwrite');
   });
 });

@@ -3,79 +3,86 @@ import { evaluate } from './connection.js';
 const DEFAULT_TIMEOUT = 10000;
 const POLL_INTERVAL = 200;
 
+// Normalize TradingView resolution spellings so a request of "D" matches the
+// API's "1D", "60" matches "60", etc. Both sides are compared after this.
+function normTf(tf) {
+  if (tf == null) return null;
+  const s = String(tf).trim().toUpperCase();
+  const m = s.match(/^1([DWM])$/);        // 1D → D, 1W → W, 1M → M
+  return m ? m[1] : s;
+}
+
+/**
+ * Wait until the chart API reports the EXPECTED symbol and/or timeframe and a
+ * non-empty bar series, then holds stable across two polls.
+ *
+ * Correctness note (xcheck round 1, finding 4): readiness is verified against
+ * the chart API's own symbol()/resolution(), not DOM heuristics, and the
+ * expected timeframe is actually checked. When an expectation is not met by
+ * the deadline this returns false — callers surface that as chart_ready:false
+ * rather than reporting a successful navigation to stale state.
+ */
 export async function waitForChartReady(expectedSymbol = null, expectedTf = null, timeout = DEFAULT_TIMEOUT) {
   const start = Date.now();
+  const wantSym = expectedSymbol ? String(expectedSymbol).toUpperCase() : null;
+  const wantTf = normTf(expectedTf);
   let lastBarCount = -1;
   let stableCount = 0;
 
   while (Date.now() - start < timeout) {
     const state = await evaluate(`
       (function() {
-        // Check for loading spinner
+        var out = { ok: false };
+        try {
+          var chart = window.TradingViewApi._activeChartWidgetWV.value();
+          out.symbol = chart.symbol();
+          out.resolution = chart.resolution();
+          var bars = chart._chartWidget.model().mainSeries().bars();
+          out.barCount = bars && typeof bars.size === 'function' ? bars.size() : 0;
+          out.ok = true;
+        } catch (e) { out.error = e.message; }
         var spinner = document.querySelector('[class*="loader"]')
           || document.querySelector('[class*="loading"]')
           || document.querySelector('[data-name="loading"]');
-        var isLoading = spinner && spinner.offsetParent !== null;
-
-        // Try to get bar count from data window or chart
-        var barCount = -1;
-        try {
-          var bars = document.querySelectorAll('[class*="bar"]');
-          barCount = bars.length;
-        } catch {}
-
-        // Get current symbol from header
-        var symbolEl = document.querySelector('[data-name="legend-source-title"]')
-          || document.querySelector('[class*="title"] [class*="apply-common-tooltip"]');
-        var currentSymbol = symbolEl ? symbolEl.textContent.trim() : '';
-
-        return { isLoading: !!isLoading, barCount: barCount, currentSymbol: currentSymbol };
+        out.isLoading = !!(spinner && spinner.offsetParent !== null);
+        return out;
       })()
     `);
 
-    if (!state) {
-      await new Promise(r => setTimeout(r, POLL_INTERVAL));
-      continue;
-    }
-
-    // Not ready if still loading
-    if (state.isLoading) {
+    if (!state || !state.ok || state.isLoading || !state.barCount) {
       stableCount = 0;
       await new Promise(r => setTimeout(r, POLL_INTERVAL));
       continue;
     }
 
-    // Check symbol match if expected
-    if (expectedSymbol && state.currentSymbol && !state.currentSymbol.toUpperCase().includes(expectedSymbol.toUpperCase())) {
-      stableCount = 0;
-      await new Promise(r => setTimeout(r, POLL_INTERVAL));
-      continue;
+    // Expectations must actually match — an unmet symbol/timeframe never
+    // counts as ready (empty/undefined API value fails the match, not skips it).
+    if (wantSym) {
+      const cur = (state.symbol || '').toUpperCase();
+      if (!cur || !cur.includes(wantSym)) { stableCount = 0; await new Promise(r => setTimeout(r, POLL_INTERVAL)); continue; }
+    }
+    if (wantTf) {
+      if (normTf(state.resolution) !== wantTf) { stableCount = 0; await new Promise(r => setTimeout(r, POLL_INTERVAL)); continue; }
     }
 
-    // Check bar count stability
-    if (state.barCount === lastBarCount && state.barCount > 0) {
-      stableCount++;
-    } else {
-      stableCount = 0;
-    }
+    // Bar count stable across two polls → data settled.
+    if (state.barCount === lastBarCount) stableCount++;
+    else stableCount = 0;
     lastBarCount = state.barCount;
 
-    if (stableCount >= 2) {
-      return true;
-    }
-
+    if (stableCount >= 2) return true;
     await new Promise(r => setTimeout(r, POLL_INTERVAL));
   }
 
-  // Timeout — return true anyway, caller should verify
-  return false;
+  return false; // expectation not met within timeout — caller reports not-ready
 }
 
 /**
- * Wait for the chart to finish (re)rendering — used before screenshots so a
- * capture right after chart_set_symbol / chart_set_timeframe doesn't grab a
- * stale frame (issue #144). Waits for any loading spinner to clear, then for
- * the symbol/resolution/canvas signature to hold stable across 3 polls.
+ * Wait for the chart to finish (re)rendering before a screenshot so a capture
+ * right after a symbol/timeframe/range change doesn't grab a stale frame.
+ * Waits for any loading spinner to clear, then for the
+ * symbol/resolution/canvas signature to hold stable across 3 polls.
+ * Returns false on timeout so the caller can report waited_for_render honestly.
  */
 export async function waitForChartRender(timeout = 5000) {
   const start = Date.now();

@@ -13,14 +13,22 @@ import { fileURLToPath } from 'url';
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const SCREENSHOT_DIR = join(dirname(dirname(__dirname)), 'generated', 'screenshots');
 
+// Monotonic per-process counter so two captures in the same millisecond get
+// distinct filenames instead of the second silently overwriting the first
+// (xcheck round 1, finding 7). Written with the exclusive 'wx' flag so any
+// residual collision surfaces as an error rather than a lost artifact.
+let _seq = 0;
+
 export async function captureScreenshot({ region, waitForRender = false } = {}) {
   mkdirSync(SCREENSHOT_DIR, { recursive: true });
 
-  if (waitForRender) await waitForChartRender();
+  let renderStable = null;
+  if (waitForRender) renderStable = await waitForChartRender();
 
   const which = region === 'chart' ? 'chart' : 'full';
   const ts = new Date().toISOString().replace(/[:.]/g, '-');
-  const filePath = join(SCREENSHOT_DIR, `tv_${which}_${ts}.png`);
+  const seq = String(_seq++).padStart(4, '0');
+  const filePath = join(SCREENSHOT_DIR, `tv_${which}_${ts}_${seq}.png`);
 
   const client = await getClient();
   let clip;
@@ -43,11 +51,19 @@ export async function captureScreenshot({ region, waitForRender = false } = {}) 
   if (clip) params.clip = clip;
 
   const { data } = await client.Page.captureScreenshot(params);
-  writeFileSync(filePath, Buffer.from(data, 'base64'));
+  const buf = Buffer.from(data, 'base64');
+  writeFileSync(filePath, buf, { flag: 'wx' });
 
-  return {
+  const result = {
     success: true, method: 'cdp', file_path: filePath, region: which,
     waited_for_render: !!waitForRender,
-    size_bytes: Buffer.from(data, 'base64').length,
+    size_bytes: buf.length,
   };
+  // Report render stability honestly: if we waited but the canvas never
+  // settled, the frame may be stale (xcheck round 1, finding 4).
+  if (waitForRender) {
+    result.render_stable = renderStable;
+    if (!renderStable) result.note = 'Chart did not stabilize within the render timeout; this frame may be stale.';
+  }
+  return result;
 }

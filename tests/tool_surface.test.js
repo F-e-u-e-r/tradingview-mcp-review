@@ -115,27 +115,73 @@ describe('tool surface (allowlist + denylist gate)', () => {
     assert.deepEqual(leaked, [], `denylisted tools leaked back in: ${leaked.join(', ')}`);
   });
 
-  it('chart_set_timeframe is enum-constrained', () => {
-    const t = tools.find(t => t.name === 'chart_set_timeframe');
-    assert.ok(Array.isArray(t.inputSchema.properties.timeframe.enum), 'timeframe must be an enum');
-    assert.ok(t.inputSchema.properties.timeframe.enum.includes('D'));
+  // Exact-schema assertions (xcheck round 1: name-only and spot-check gates
+  // let a widened schema through — assert full property sets, exact enums,
+  // and strict number types with no coercion).
+  const prop = (name, key) => tools.find(t => t.name === name).inputSchema.properties[key];
+  const propKeys = (name) => {
+    const s = tools.find(t => t.name === name).inputSchema;
+    return Object.keys(s.properties || {}).sort();
+  };
+
+  it('no-argument tools accept no arguments', () => {
+    for (const name of ['tv_health_check', 'chart_get_state']) {
+      assert.deepEqual(propKeys(name), [], `${name} must take no inputs`);
+    }
   });
 
-  it('chart_set_symbol has a length cap', () => {
-    const t = tools.find(t => t.name === 'chart_set_symbol');
-    assert.equal(t.inputSchema.properties.symbol.maxLength, 32);
+  it('draw_clear: exactly {all}, boolean, defaults to session-scoped', () => {
+    assert.deepEqual(propKeys('draw_clear'), ['all']);
+    assert.equal(prop('draw_clear', 'all').type, 'boolean');
   });
 
-  it('draw_shape allows only fixed shapes and no style/text/point2 inputs', () => {
+  it('chart_set_symbol: exactly {symbol}, string, length 1..32', () => {
+    assert.deepEqual(propKeys('chart_set_symbol'), ['symbol']);
+    const s = prop('chart_set_symbol', 'symbol');
+    assert.equal(s.type, 'string');
+    assert.equal(s.minLength, 1);
+    assert.equal(s.maxLength, 32);
+  });
+
+  it('chart_set_timeframe: exactly {timeframe}, exact enum', () => {
+    assert.deepEqual(propKeys('chart_set_timeframe'), ['timeframe']);
+    assert.deepEqual(
+      [...prop('chart_set_timeframe', 'timeframe').enum].sort(),
+      ['1', '120', '15', '240', '3', '30', '45', '5', '60', 'D', 'M', 'W'],
+    );
+  });
+
+  it('chart_set_visible_range: exactly {from,to}, strict integer seconds', () => {
+    assert.deepEqual(propKeys('chart_set_visible_range'), ['from', 'to']);
+    assert.equal(prop('chart_set_visible_range', 'from').type, 'integer');
+    assert.equal(prop('chart_set_visible_range', 'to').type, 'integer');
+  });
+
+  it('data_get_ohlcv: exactly {count,from,summary,to}, strict types', () => {
+    assert.deepEqual(propKeys('data_get_ohlcv'), ['count', 'from', 'summary', 'to']);
+    assert.equal(prop('data_get_ohlcv', 'count').type, 'integer');
+    assert.equal(prop('data_get_ohlcv', 'count').maximum, 500);
+    assert.equal(prop('data_get_ohlcv', 'from').type, 'integer');
+    assert.equal(prop('data_get_ohlcv', 'to').type, 'integer');
+    assert.equal(prop('data_get_ohlcv', 'summary').type, 'boolean');
+  });
+
+  it('draw_shape: exactly {shape,point}, exact shape enum, strict point {time,price}', () => {
+    assert.deepEqual(propKeys('draw_shape'), ['point', 'shape']);
+    assert.deepEqual([...prop('draw_shape', 'shape').enum].sort(), ['horizontal_line', 'vertical_line']);
+    const point = prop('draw_shape', 'point');
+    assert.deepEqual(Object.keys(point.properties).sort(), ['price', 'time'], 'point must carry only time+price');
+    assert.deepEqual([...point.required].sort(), ['price', 'time']);
+    assert.equal(point.properties.time.type, 'integer');
+    assert.equal(point.properties.price.type, 'number');
+    assert.equal(point.additionalProperties, false, 'point must reject extra keys');
     const t = tools.find(t => t.name === 'draw_shape');
-    assert.deepEqual([...t.inputSchema.properties.shape.enum].sort(), ['horizontal_line', 'vertical_line']);
-    assert.deepEqual(Object.keys(t.inputSchema.properties).sort(), ['point', 'shape']);
+    assert.deepEqual([...t.inputSchema.required].sort(), ['point', 'shape']);
   });
 
-  it('capture_screenshot accepts no filename or path input', () => {
-    const t = tools.find(t => t.name === 'capture_screenshot');
-    const props = Object.keys(t.inputSchema.properties).sort();
-    assert.deepEqual(props, ['region', 'wait_for_render']);
-    assert.deepEqual([...t.inputSchema.properties.region.enum].sort(), ['chart', 'full']);
+  it('capture_screenshot: exactly {region,wait_for_render}, exact region enum', () => {
+    assert.deepEqual(propKeys('capture_screenshot'), ['region', 'wait_for_render']);
+    assert.deepEqual([...prop('capture_screenshot', 'region').enum].sort(), ['chart', 'full']);
+    assert.equal(prop('capture_screenshot', 'wait_for_render').type, 'boolean');
   });
 });

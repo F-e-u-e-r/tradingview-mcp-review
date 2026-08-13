@@ -52,6 +52,39 @@ export async function getClient() {
   return connect();
 }
 
+// The CDP target list is fetched from the local debug port, but its entries
+// are attacker-influenceable if something other than TradingView Desktop is
+// listening (or a page controls its own URL/title). To keep ALL traffic on
+// loopback (xcheck round 1, findings on redirect-following and target-host
+// trust), the local fetch refuses to follow redirects, and any target's
+// webSocketDebuggerUrl host must itself be loopback before we connect.
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]', '::1']);
+
+function isLoopbackWsUrl(wsUrl) {
+  if (!wsUrl) return true; // no explicit ws url → chrome-remote-interface builds one from CDP_HOST
+  try {
+    const u = new URL(wsUrl);
+    if (u.protocol !== 'ws:' && u.protocol !== 'wss:') return false;
+    return LOOPBACK_HOSTS.has(u.hostname) && (u.port === '' || u.port === String(CDP_PORT));
+  } catch {
+    return false;
+  }
+}
+
+// Only require the URL to be TradingView's real chart origin — never a page
+// that merely contains the substring "tradingview" somewhere in an
+// attacker-chosen URL.
+function isTradingViewChartUrl(url) {
+  try {
+    const u = new URL(url);
+    return (u.protocol === 'https:' || u.protocol === 'http:')
+      && /(^|\.)tradingview\.com$/i.test(u.hostname)
+      && /^\/chart(\/|$)/.test(u.pathname);
+  } catch {
+    return false;
+  }
+}
+
 export async function connect() {
   let lastError;
   for (let attempt = 0; attempt < MAX_RETRIES; attempt++) {
@@ -59,6 +92,9 @@ export async function connect() {
       const target = await findChartTarget();
       if (!target) {
         throw new Error('No TradingView chart target found. Is TradingView open with a chart?');
+      }
+      if (!isLoopbackWsUrl(target.webSocketDebuggerUrl)) {
+        throw new Error(`Refusing CDP target whose debugger URL is not loopback: ${target.webSocketDebuggerUrl}`);
       }
       targetInfo = target;
       client = await CDP({ host: CDP_HOST, port: CDP_PORT, target: target.id });
@@ -78,13 +114,19 @@ export async function connect() {
   throw new Error(`CDP connection failed after ${MAX_RETRIES} attempts: ${lastError?.message}`);
 }
 
+async function fetchTargets() {
+  // redirect:'manual' → a 3xx from whatever is on the port is NOT followed to
+  // an external host; we only accept a direct 200 from loopback.
+  const resp = await fetch(`http://${CDP_HOST}:${CDP_PORT}/json/list`, { redirect: 'manual' });
+  if (!resp.ok) {
+    throw new Error(`CDP /json/list returned ${resp.status} ${resp.statusText || ''} (expected a direct 200 from ${CDP_HOST}:${CDP_PORT})`);
+  }
+  return resp.json();
+}
+
 async function findChartTarget() {
-  const resp = await fetch(`http://${CDP_HOST}:${CDP_PORT}/json/list`);
-  const targets = await resp.json();
-  // Prefer targets with tradingview.com/chart in the URL
-  return targets.find(t => t.type === 'page' && /tradingview\.com\/chart/i.test(t.url))
-    || targets.find(t => t.type === 'page' && /tradingview/i.test(t.url))
-    || null;
+  const targets = await fetchTargets();
+  return targets.find(t => t.type === 'page' && isTradingViewChartUrl(t.url)) || null;
 }
 
 export async function getTargetInfo() {
